@@ -3,7 +3,9 @@ import concurrent.futures
 from datetime import datetime
 from html import escape
 from pathlib import Path
+import argparse
 import ipaddress
+import json
 import os
 import re
 import base64
@@ -114,6 +116,8 @@ def run_remote(client, command):
 
 # Escaped Persian strings keep the Python source readable in LTR editors.
 FA = {
+    "details": '\u062c\u0632\u0626\u06cc\u0627\u062a \u0622\u0632\u0645\u0648\u0646',
+    "Discovery": '\u0622\u062f\u0631\u0633 \u062f\u0648 \u0633\u0631 \u062a\u0648\u0646\u0644 \u0628\u0647\u200c\u0637\u0648\u0631 \u06cc\u06a9\u062a\u0627 \u0634\u0646\u0627\u0633\u0627\u06cc\u06cc \u0646\u0634\u062f\u061b \u067e\u06cc\u0646\u06af \u0627\u062c\u0631\u0627 \u0646\u0634\u062f.',
     'ms': '\u0645\u06cc\u0644\u06cc\u200c\u062b\u0627\u0646\u06cc\u0647',
     'rtt': '\u0645\u06cc\u0627\u0646\u06af\u06cc\u0646 \u0632\u0645\u0627\u0646 \u0631\u0641\u062a\u200c\u0648\u0628\u0631\u06af\u0634\u062a',
     'loss': '\u0628\u0633\u062a\u0647\u200c\u0647\u0627\u06cc \u0627\u0632\u062f\u0633\u062a\u200c\u0631\u0641\u062a\u0647',
@@ -147,7 +151,7 @@ def write_report(white, results, pings, h3):
     for label in ("Iran", "Abroad"):
         cells = []
         for status, detail in (results[label], pings[label], h3[label]):
-            diagnostic = f'<pre dir="ltr">{escape(detail)}</pre>' if detail else ""
+            diagnostic = f'<details><summary>{FA["details"]}</summary><pre dir="ltr">{escape(detail)}</pre></details>' if detail else ""
             if status in ("Reply", "No reply"):
                 diagnostic = escape(ping_summary(detail)) + diagnostic
             cells.append(f"<td>{FA[status]}{diagnostic}</td>")
@@ -158,7 +162,7 @@ def write_report(white, results, pings, h3):
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{FA['title']}</title>
 <style>
-body {{font: 1rem/1.8 Tahoma,sans-serif;color:#172e38;max-width:46rem;margin:3rem auto;padding:0 1rem}}
+body {{font: 1rem/1.8 Tahoma,sans-serif;color:#172e38;max-width:72rem;margin:3rem auto;padding:0 1rem}}
 table {{width:100%;border-collapse:collapse}} th,td {{text-align:start;padding:.7rem;border-bottom:1px solid #cdd}}
 thead {{background:#eaf2f1}} pre {{white-space:pre-wrap;overflow-wrap:anywhere;text-align:left}}
 </style>
@@ -174,7 +178,64 @@ thead {{background:#eaf2f1}} pre {{white-space:pre-wrap;overflow-wrap:anywhere;t
     return target
 
 
+def tunnel_addresses(client):
+    code, output = run_remote(client, "ip -j -d -4 address show up")
+    if code:
+        raise ValueError(output or "Could not read interface inventory")
+    addresses = []
+    kinds = {"tun", "wireguard", "gre", "gretap", "ipip", "vti", "vxlan", "geneve"}
+    for link in json.loads(output):
+        name = link.get("ifname", "")
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]*", name):
+            continue
+        if link.get("linkinfo", {}).get("info_kind") not in kinds:
+            continue
+        for addr in link.get("addr_info", []):
+            if addr.get("family") != "inet":
+                continue
+            local = ipaddress.IPv4Address(addr["local"])
+            remote = addr.get("peer")
+            network = ipaddress.IPv4Network((local, addr["prefixlen"]), strict=False)
+            peer = ipaddress.IPv4Interface(remote).ip if remote else None
+            addresses.append((name, local, network, peer))
+    return addresses
+
+
+def find_pairs(left, right):
+    pairs = set()
+    for dev, local, subnet, peer in left:
+        for other, remote, other_subnet, other_peer in right:
+            if local == remote:
+                continue
+            if (peer == remote if peer else remote in subnet) and (
+                    other_peer == local if other_peer else local in other_subnet):
+                pairs.add(((dev, str(remote)), (other, str(local))))
+    return sorted(pairs)
+
+
+def auto_targets(endpoints, pings):
+    if len(endpoints) != 2:
+        reason = "Both SSH sessions are required for automatic discovery."
+    else:
+        try:
+            pairs = find_pairs(tunnel_addresses(endpoints["Iran"]),
+                               tunnel_addresses(endpoints["Abroad"]))
+            if len(pairs) == 1:
+                print(f"Tunnel ping targets: {pairs[0]}")
+                return dict(zip(("Iran", "Abroad"), pairs[0]))
+            reason = f"Matching IPv4 tunnel pairs: {len(pairs)}. Use --manual to specify endpoints."
+        except (ValueError, KeyError, OSError, EOFError, paramiko.SSHException) as error:
+            reason = f"Interface discovery failed: {error}"
+    print(reason)
+    for label in pings:
+        pings[label] = ("Discovery", reason)
+    return {}
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manual", action="store_true", help="Specify interfaces, ping peers and optional HTTP/3 service")
+    args = parser.parse_args()
     white = read_ip("Expected source IPv4 address (white IP): ")
     endpoints = {}
     interfaces = {}
@@ -187,6 +248,9 @@ def main():
         for label in ("Iran", "Abroad"):
             try:
                 endpoints[label] = login(label)
+                if not args.manual:
+                    interfaces[label] = "any"
+                    continue
                 iface = input("Capture interface [default: any]: ").strip()
                 if iface and not re.fullmatch(r"[a-zA-Z0-9_.:-]+", iface):
                     raise ValueError("Invalid interface name")
@@ -213,6 +277,8 @@ def main():
                 else:
                     results[label] = ("Setup error", str(error))
                 print(f"{label}: setup failed ({error})")
+        if not args.manual:
+            targets = auto_targets(endpoints, pings)
         if interfaces:
             print("Starting capture on: " + ", ".join(interfaces), flush=True)
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
