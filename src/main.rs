@@ -154,11 +154,40 @@ fn menu(role: &str) -> Result<()> {
         if let Err(e)=result { eprintln!("{e}"); }
     }
 }
+fn serve_socks(exit_host: IpAddr, port: u16) -> Result<()> {
+    if port == 0 {
+        return Err("SOCKS port must be between 1 and 65535".into());
+    }
+    let bind = format!("127.0.0.1:{port}");
+    eprintln!("Starting SSH SOCKS5 on {bind} via {exit_host} (Ctrl+C to stop)");
+    let status = Command::new("ssh")
+        .args([
+            "-N", "-T", "-a", "-x", "-oBatchMode=yes",
+            "-oStrictHostKeyChecking=yes", "-oExitOnForwardFailure=yes",
+            "-oConnectTimeout=10", "-oServerAliveInterval=15",
+            "-oServerAliveCountMax=3", "-oControlMaster=no", "-oControlPath=none",
+            "-D", &bind,
+        ])
+        .arg(exit_host.to_string())
+        .status()?;
+    if !status.success() {
+        return Err(format!("SSH SOCKS connection ended with {status}").into());
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("socks") {
+        return match args.as_slice() {
+            [_, host] => serve_socks(host.parse()?, 1080),
+            [_, host, port] => serve_socks(host.parse()?, port.parse()?),
+            _ => Err("Usage: tunnel-watch socks EXIT_IP [LOCAL_PORT]".into()),
+        };
+    }
     let dir = env::var_os("TUNNEL_WATCH_DIR").map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(env::var_os("HOME").unwrap_or_default()).join("tunnel-watch"));
     fs::create_dir_all(&dir)?; env::set_current_dir(&dir)?;
-    let args: Vec<_>=env::args().skip(1).collect();
     if !Path::new("role").exists() && args.is_empty() {
         for (i,r) in ROLES.iter().enumerate() { println!("{} {r}",i+1); }
         let n: usize=ask("Select role")?.parse()?;
