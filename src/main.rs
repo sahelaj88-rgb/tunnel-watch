@@ -180,7 +180,7 @@ fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("socks") {
         return match args.as_slice() {
-            [_, host] => serve_socks(host.parse()?, 1080),
+            [_, host] => serve_socks(host.parse()?, 10808),
             [_, host, port] => serve_socks(host.parse()?, port.parse()?),
             _ => Err("Usage: tunnel-watch socks EXIT_IP [LOCAL_PORT]".into()),
         };
